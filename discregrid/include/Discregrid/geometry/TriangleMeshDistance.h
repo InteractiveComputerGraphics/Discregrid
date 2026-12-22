@@ -232,14 +232,14 @@ inline Discregrid::TriangleMeshDistance::TriangleMeshDistance(const TriangleMesh
 template<typename FLOAT, typename INT, typename SIZE_T>
 inline void Discregrid::TriangleMeshDistance::construct(const FLOAT* vertices, const SIZE_T n_vertices, const INT* triangles, const SIZE_T n_triangles)
 {
-	this->vertices.resize(3 * n_vertices);
+	this->vertices.resize((size_t)n_vertices);
 	for (size_t i = 0; i < (size_t)n_vertices; i++) {
 		this->vertices[i][0] = (double)vertices[3*i + 0];
 		this->vertices[i][1] = (double)vertices[3*i + 1];
 		this->vertices[i][2] = (double)vertices[3*i + 2];
 	}
 
-	this->triangles.resize(3 * n_triangles);
+	this->triangles.resize((size_t)n_triangles);
 	for (size_t i = 0; i < (size_t)n_triangles; i++) {
 		this->triangles[i][0] = (int)triangles[3*i + 0];
 		this->triangles[i][1] = (int)triangles[3*i + 1];
@@ -394,10 +394,10 @@ inline void Discregrid::TriangleMeshDistance::_construct()
 		const Vec3d triangle_normal = (b - a).cross(c - a).normalized();
 		this->pseudonormals_triangles[i] = triangle_normal;
 
-		// Vertex
-		const double alpha_0 = std::acos(std::abs((b - a).normalized().dot((c - a).normalized())));
-		const double alpha_1 = std::acos(std::abs((a - b).normalized().dot((c - b).normalized())));
-		const double alpha_2 = std::acos(std::abs((b - c).normalized().dot((a - c).normalized())));
+		// Vertex (angle weighted pseudonormal; the cosine is clamped to [-1, 1], rounding could make acos return NaN)
+		const double alpha_0 = std::acos(std::min(1.0, std::max(-1.0, (b - a).normalized().dot((c - a).normalized()))));
+		const double alpha_1 = std::acos(std::min(1.0, std::max(-1.0, (a - b).normalized().dot((c - b).normalized()))));
+		const double alpha_2 = std::acos(std::min(1.0, std::max(-1.0, (b - c).normalized().dot((a - c).normalized()))));
 		this->pseudonormals_vertices[triangle[0]] += alpha_0 * triangle_normal;
 		this->pseudonormals_vertices[triangle[1]] += alpha_1 * triangle_normal;
 		this->pseudonormals_vertices[triangle[2]] += alpha_2 * triangle_normal;

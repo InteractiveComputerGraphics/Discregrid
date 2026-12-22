@@ -599,6 +599,51 @@ zValue(Vector3d const &x, double invCellSize)
 
 	return morton_lut(p);
 }
+
+// Position of node j (ordering of abscissae_ / cell node indices) of the cell with multi-index mi.
+// Uses the same arithmetic as CubicLagrangeDiscreteGrid::indexToNodePosition, so that the
+// results are bit-identical.
+Vector3d
+cellNodePosition(Vector3d const &domain_min, Vector3d const &cell_size,
+				 DiscreteGrid::MultiIndex const &mi, unsigned int j)
+{
+	auto ijk = Matrix<unsigned int, 3, 1>(mi[0], mi[1], mi[2]);
+	auto edge_dim = -1;
+	auto second_edge_node = false;
+	for (auto d = 0; d < 3; ++d)
+	{
+		auto const a = abscissae_[j][d];
+		if (a == 1.0)
+			++ijk(d);
+		else if (a != -1.0)
+		{
+			edge_dim = d;
+			second_edge_node = a > 0.0;
+		}
+	}
+
+	auto x = Vector3d{};
+	x = domain_min + cell_size.cwiseProduct(ijk.cast<double>());
+	if (edge_dim >= 0)
+		x(edge_dim) += (1.0 + (second_edge_node ? 1.0 : 0.0)) / 3.0 * cell_size[edge_dim];
+	return x;
+}
+
+// Local coordinates xi in [-1,1]^3 of x in the cell with multi-index mi and the factor c0
+// required for the gradient. The arithmetic is the same as computing the cell's subdomain
+// via DiscreteGrid::subdomain() (without decoding the cell index again), so that the
+// results are bit-identical.
+inline void
+localCoordinates(Vector3d const &x, Vector3d const &domain_min, Vector3d const &cell_size,
+				 Matrix<unsigned int, 3, 1> const &mi, Vector3d &c0, Vector3d &xi)
+{
+	auto const sd_min = (domain_min + mi.cast<double>().cwiseProduct(cell_size)).eval();
+	auto const sd_max = (sd_min + cell_size).eval();
+	auto const denom = (sd_max - sd_min).eval();
+	c0 = Vector3d::Constant(2.0).cwiseQuotient(denom).eval();
+	auto const c1 = (sd_max + sd_min).cwiseQuotient(denom).eval();
+	xi = (c0.cwiseProduct(x) - c1).eval();
+}
 } // namespace
 
 Vector3d
@@ -913,36 +958,32 @@ CubicLagrangeDiscreteGrid::determineShapeFunctions(unsigned int field_id, Eigen:
 		mi[1] = m_resolution[1] - 1;
 	if (mi[2] >= m_resolution[2])
 		mi[2] = m_resolution[2] - 1;
-	auto i = multiToSingleIndex({ { mi(0), mi(1), mi(2) } });
-	auto i_ = m_cell_map[field_id][i];
+	auto const i = multiToSingleIndex({ { mi(0), mi(1), mi(2) } });
+	auto const i_ = m_cell_map[field_id][i];
 	if (i_ == std::numeric_limits<unsigned int>::max())
 		return false;
 
-	auto sd = subdomain(i);
-	i = i_;
-	auto d = sd.diagonal().eval();
+	auto xi = Vector3d{};
+	localCoordinates(x, m_domain.min(), m_cell_size, mi, c0, xi);
 
-	auto denom = (sd.max() - sd.min()).eval();
-	c0 = Vector3d::Constant(2.0).cwiseQuotient(denom).eval();
-	auto c1 = (sd.max() + sd.min()).cwiseQuotient(denom).eval();
-	auto xi = (c0.cwiseProduct(x) - c1).eval();
-
-	cell = m_cells[field_id][i];
+	cell = m_cells[field_id][i_];
 	N = shape_function_(xi, dN);
 	return true;
 }
 
-double 
+double
 CubicLagrangeDiscreteGrid::interpolate(unsigned int field_id, Eigen::Vector3d const& xi, const std::array<unsigned int, 32> &cell, const Eigen::Vector3d &c0, const Eigen::Matrix<double, 32, 1> &N,
 	Eigen::Vector3d* gradient, Eigen::Matrix<double, 32, 3> *dN) const
 {
+	// Local pointer and accumulators: the compiler cannot keep them in registers otherwise,
+	// since the writes through gradient might alias them. The summation order is unchanged.
+	auto const *nodes = m_nodes[field_id].data();
 	if (!gradient)
 	{
 		auto phi = 0.0;
 		for (auto j = 0u; j < 32u; ++j)
 		{
-			auto v = cell[j];
-			auto c = m_nodes[field_id][v];
+			auto const c = nodes[cell[j]];
 			if (c == std::numeric_limits<double>::max())
 			{
 				return std::numeric_limits<double>::max();
@@ -953,22 +994,23 @@ CubicLagrangeDiscreteGrid::interpolate(unsigned int field_id, Eigen::Vector3d co
 		return phi;
 	}
 
+	auto const &dN_ = *dN;
 	auto phi = 0.0;
-	gradient->setZero();
+	auto gx = 0.0, gy = 0.0, gz = 0.0;
 	for (auto j = 0u; j < 32u; ++j)
 	{
-		auto v = cell[j];
-		auto c = m_nodes[field_id][v];
+		auto const c = nodes[cell[j]];
 		if (c == std::numeric_limits<double>::max())
 		{
 			gradient->setZero();
 			return std::numeric_limits<double>::max();
 		}
 		phi += c * N[j];
-		(*gradient)(0) += c * (*dN)(j, 0);
-		(*gradient)(1) += c * (*dN)(j, 1);
-		(*gradient)(2) += c * (*dN)(j, 2);
+		gx += c * dN_(j, 0);
+		gy += c * dN_(j, 1);
+		gz += c * dN_(j, 2);
 	}
+	*gradient = Vector3d(gx, gy, gz);
 	gradient->array() *= c0.array();
 
 	return phi;
@@ -988,130 +1030,79 @@ CubicLagrangeDiscreteGrid::interpolate(unsigned int field_id, Vector3d const &x,
 		mi[1] = m_resolution[1] - 1;
 	if (mi[2] >= m_resolution[2])
 		mi[2] = m_resolution[2] - 1;
-	auto i = multiToSingleIndex({{mi(0), mi(1), mi(2)}});
-	auto i_ = m_cell_map[field_id][i];
+	auto const i = multiToSingleIndex({{mi(0), mi(1), mi(2)}});
+	auto const i_ = m_cell_map[field_id][i];
 	if (i_ == std::numeric_limits<unsigned int>::max())
 		return std::numeric_limits<double>::max();
 
-	auto sd = subdomain(i);
-	i = i_;
-	auto d = sd.diagonal().eval();
+	auto c0 = Vector3d{};
+	auto xi = Vector3d{};
+	localCoordinates(x, m_domain.min(), m_cell_size, mi, c0, xi);
 
-	auto denom = (sd.max() - sd.min()).eval();
-	auto c0 = Vector3d::Constant(2.0).cwiseQuotient(denom).eval();
-	auto c1 = (sd.max() + sd.min()).cwiseQuotient(denom).eval();
-	auto xi = (c0.cwiseProduct(x) - c1).eval();
-
-	auto const &cell = m_cells[field_id][i];
+	auto const &cell = m_cells[field_id][i_];
 	if (!gradient)
 	{
-		//auto phi = m_coefficients[field_id][i].dot(shape_function_(xi, nullptr));
-		auto phi = 0.0;
-		auto N = shape_function_(xi, nullptr);
-		for (auto j = 0u; j < 32u; ++j)
-		{
-			auto v = cell[j];
-			auto c = m_nodes[field_id][v];
-			if (c == std::numeric_limits<double>::max())
-			{
-				return std::numeric_limits<double>::max();
-			}
-			phi += c * N[j];
-		}
-
-		return phi;
+		auto const N = shape_function_(xi, nullptr);
+		return CubicLagrangeDiscreteGrid::interpolate(field_id, xi, cell, c0, N);
 	}
 
 	auto dN = Matrix<double, 32, 3>{};
-	auto N = shape_function_(xi, &dN);
-
-	// TEST
-	//auto eps = 1.0e-6;
-	//auto ndN = Matrix<double, 32, 3>{};
-	//for (auto j = 0u; j < 3u; ++j)
-	//{
-	//    auto xip = xi;
-	//    xip(j) += eps;
-	//    auto xim = xi;
-	//    xim(j) -= eps;
-	//    auto Np = shape_function_(xip, nullptr);
-	//    auto Nm = shape_function_(xim, nullptr);
-	//    ndN.col(j) = (Np - Nm) / (2.0 * eps);
-	//}
-	//std::cout << (dN - ndN).cwiseAbs().maxCoeff() /*/ (dN.maxCoeff())*/ << std::endl;
-	///
-
-	auto phi = 0.0;
-	gradient->setZero();
-	for (auto j = 0u; j < 32u; ++j)
-	{
-		auto v = cell[j];
-		auto c = m_nodes[field_id][v];
-		if (c == std::numeric_limits<double>::max())
-		{
-			gradient->setZero();
-			return std::numeric_limits<double>::max();
-		}
-		phi += c * N[j];
-		(*gradient)(0) += c * dN(j, 0);
-		(*gradient)(1) += c * dN(j, 1);
-		(*gradient)(2) += c * dN(j, 2);
-	}
-	gradient->array() *= c0.array();
-
-	return phi;
+	auto const N = shape_function_(xi, &dN);
+	return CubicLagrangeDiscreteGrid::interpolate(field_id, xi, cell, c0, N, gradient, &dN);
 }
 
 void CubicLagrangeDiscreteGrid::reduceField(unsigned int field_id, Predicate pred)
 {
 	auto &coeffs = m_nodes[field_id];
 	auto &cells = m_cells[field_id];
+	auto &cell_map = m_cell_map[field_id];
+
+	// Determine the node positions via the cells referencing them. In contrast to
+	// indexToNodePosition() this also works for fields that have already been reduced,
+	// where the node and cell indices no longer follow the global grid numbering.
+	auto node_positions = std::vector<Vector3d>(coeffs.size(), Vector3d::Zero());
+	for (auto l = 0u; l < m_n_cells; ++l)
+	{
+		auto const c = cell_map[l];
+		if (c == std::numeric_limits<unsigned int>::max())
+			continue;
+		auto const mi = singleToMultiIndex(l);
+		for (auto j = 0u; j < 32u; ++j)
+			node_positions[cells[c][j]] = cellNodePosition(m_domain.min(), m_cell_size, mi, j);
+	}
+
 	auto keep = std::vector<bool>(coeffs.size());
 	for (auto l = 0u; l < coeffs.size(); ++l)
 	{
-		auto xi = indexToNodePosition(l);
-		keep[l] = pred(xi, coeffs[l]) && coeffs[l] != std::numeric_limits<double>::max();
+		keep[l] = pred(node_positions[l], coeffs[l]) && coeffs[l] != std::numeric_limits<double>::max();
 	}
 
-	auto &cell_map = m_cell_map[field_id];
-	cell_map.resize(m_n_cells);
-	std::iota(cell_map.begin(), cell_map.end(), 0u);
-
+	// Reduce cells. Cells which were already discarded stay discarded.
 	auto cells_ = cells;
 	cells.clear();
-	for (auto i = 0u; i < cells_.size(); ++i)
+	for (auto l = 0u; l < m_n_cells; ++l)
 	{
+		auto const c = cell_map[l];
+		if (c == std::numeric_limits<unsigned int>::max())
+			continue;
+
 		auto keep_cell = false;
-		auto vals = std::vector<double>{};
-		for (auto v : cells_[i])
-		{
+		for (auto v : cells_[c])
 			keep_cell |= keep[v];
-			vals.push_back(coeffs[v]);
-		}
 		if (keep_cell)
 		{
-			cells.push_back(cells_[i]);
-			cell_map[i] = static_cast<unsigned int>(cells.size() - 1);
+			cells.push_back(cells_[c]);
+			cell_map[l] = static_cast<unsigned int>(cells.size() - 1);
 		}
 		else
-			cell_map[i] = std::numeric_limits<unsigned int>::max();
+			cell_map[l] = std::numeric_limits<unsigned int>::max();
 	}
 
-	auto n = Matrix<unsigned int, 3, 1>::Map(m_resolution.data());
-
-	auto nv = (n[0] + 1) * (n[1] + 1) * (n[2] + 1);
-	auto ne_x = (n[0] + 0) * (n[1] + 1) * (n[2] + 1);
-	auto ne_y = (n[0] + 1) * (n[1] + 0) * (n[2] + 1);
-	auto ne_z = (n[0] + 1) * (n[1] + 1) * (n[2] + 0);
-	auto ne = ne_x + ne_y + ne_z;
-
 	// Reduce vertices.
-	auto xi = Vector3d{};
 	auto z_values = std::vector<uint64_t>(coeffs.size());
 	for (auto l = 0u; l < coeffs.size(); ++l)
 	{
-		auto xi = indexToNodePosition(l);
-		z_values[l] = zValue(xi, 4.0 * m_inv_cell_size.minCoeff());
+		z_values[l] = zValue(node_positions[l], 4.0 * m_inv_cell_size.minCoeff());
 	}
 
 	std::fill(keep.begin(), keep.end(), false);
